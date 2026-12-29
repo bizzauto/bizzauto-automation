@@ -1,8 +1,9 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { Capacitor } from '@capacitor/core';
+import { webFetchBase } from '../lib/api';
 
-const API_URL = import.meta.env.VITE_API_URL || '';
-const GOOGLE_CLIENT_ID = import.meta.env.VITE_GOOGLE_CLIENT_ID || '';
+const API_BASE = webFetchBase();
+const BUILD_GOOGLE_CLIENT_ID = import.meta.env.VITE_GOOGLE_CLIENT_ID || '';
 // Google Identity Services popup Android-WebView mein blocked hota hai
 // ("temporarily unavailable") — native app mein redirect flow use karte hain.
 const IS_NATIVE = typeof Capacitor !== 'undefined' && Capacitor.isNativePlatform();
@@ -49,12 +50,35 @@ const GoogleLoginButton: React.FC<Props> = ({
   const buttonRef = useRef<HTMLDivElement>(null);
   const [loading, setLoading] = useState(false);
   const [sdkReady, setSdkReady] = useState(false);
+  // Prefer the build-time ID, but fall back to the server's runtime
+  // GOOGLE_CLIENT_ID. Deployments that build without Docker/Coolify build args
+  // still get a working Google button (client ID is public, not a secret).
+  const [googleClientId, setGoogleClientId] = useState(BUILD_GOOGLE_CLIENT_ID);
+
+  useEffect(() => {
+    if (googleClientId) return;
+    let cancelled = false;
+    fetch(`${API_BASE}/auth/google/config`)
+      .then((res) => (res.ok ? res.json() : null))
+      .then((json) => {
+        const id = json?.data?.clientId || json?.clientId || '';
+        if (!cancelled && typeof id === 'string' && id) {
+          setGoogleClientId(id);
+        }
+      })
+      .catch((err) => {
+        console.warn('[WARN] Could not load Google client config from server:', err);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [googleClientId]);
 
   // Handle the credential (ID token) from Google
   const handleCredentialResponse = async (response: { credential: string }) => {
     setLoading(true);
     try {
-      const res = await fetch(`${API_URL}/api/auth/google`, {
+      const res = await fetch(`${API_BASE}/auth/google`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ credential: response.credential }),
@@ -111,8 +135,7 @@ const GoogleLoginButton: React.FC<Props> = ({
   // button for THIS mount. The previous module-level guard skipped
   // initialize+renderButton on remount, leaving the container empty.
   useEffect(() => {
-    if (!GOOGLE_CLIENT_ID) {
-      console.warn('[WARN] VITE_GOOGLE_CLIENT_ID is not set — Google sign-in will not work.');
+    if (!googleClientId) {
       return;
     }
     // Native WebView: GIS iframe render skip karo (overlap + blocked popup)
@@ -129,15 +152,15 @@ const GoogleLoginButton: React.FC<Props> = ({
         return;
       }
 
-      if (gsiInitializedClientId !== GOOGLE_CLIENT_ID) {
+      if (gsiInitializedClientId !== googleClientId) {
         gsi.initialize({
-          client_id: GOOGLE_CLIENT_ID,
+          client_id: googleClientId,
           callback: dispatchGoogleCredential,
           auto_select: false,
           cancel_on_tap_outside: true,
           prompt: 'select_account',  // Always show account picker, not auto-select
         });
-        gsiInitializedClientId = GOOGLE_CLIENT_ID;
+        gsiInitializedClientId = googleClientId;
       }
 
       const container = buttonRef.current;
@@ -165,7 +188,7 @@ const GoogleLoginButton: React.FC<Props> = ({
       mounted = false;
       if (retryTimer) clearTimeout(retryTimer);
     };
-  }, [text]);
+  }, [googleClientId, text]);
 
   // Fallback: manual prompt if button render fails
   const handleClick = () => {
@@ -174,28 +197,26 @@ const GoogleLoginButton: React.FC<Props> = ({
     // Native (Capacitor) WebView: GIS popup blocked → full redirect flow
     if (IS_NATIVE) {
       setLoading(true);
-      window.location.href = `${API_URL}/api/auth/google/url`;
+      window.location.href = `${API_BASE}/auth/google/url`;
       return;
     }
 
-    if (sdkReady && window.google?.accounts?.id) {
+    if (googleClientId && sdkReady && window.google?.accounts?.id) {
       window.google.accounts.id.prompt((notification) => {
         if (notification.isNotDisplayed() || notification.isSkippedMoment()) {
           // Popup blocked (e.g. WebView / strict cookie settings): fall back to
           // the server-driven full-page OAuth redirect flow.
-          window.location.href = `${API_URL}/api/auth/google/url`;
+          window.location.href = `${API_BASE}/auth/google/url`;
         }
       });
-    } else if (window.google?.accounts?.id) {
+    } else if (googleClientId && window.google?.accounts?.id) {
       window.google.accounts.id.prompt();
     } else {
-      if (onError) onError('Google sign-in is loading. Please try again in a moment.');
+      // GSI not ready/config missing: use server-driven OAuth redirect flow.
+      setLoading(true);
+      window.location.href = `${API_BASE}/auth/google/url`;
     }
   };
-
-  if (!GOOGLE_CLIENT_ID) {
-    return null;
-  }
 
   return (
     <div className={`flex flex-col items-center gap-2 w-full ${className}`}>

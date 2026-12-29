@@ -98,6 +98,16 @@ function resolveFrontendBaseUrl(requested?: unknown): string {
 }
 
 // ==================== GOOGLE OAUTH REDIRECT FLOW ====================
+// GET /api/auth/google/config - Public runtime Google client ID for the GIS button.
+// The client ID is public (it appears in every OAuth URL), and serving it from
+// runtime env means deployments built without VITE_GOOGLE_CLIENT_ID still get
+// a working Google button without rebuilding the client bundle.
+router.get('/google/config', (_req: Request, res: Response) => {
+  const clientId = process.env.GOOGLE_CLIENT_ID || '';
+  res.set('Cache-Control', 'public, max-age=300');
+  res.json({ success: true, data: { clientId } });
+});
+
 // GET /api/auth/google/url - Generate Google OAuth URL for redirect
 router.get('/google/url', (req: Request, res: Response) => {
   const clientId = process.env.GOOGLE_CLIENT_ID;
