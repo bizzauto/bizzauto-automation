@@ -97,8 +97,31 @@ async function fetchTemplates(): Promise<WATemplate[]> {
   try {
     const res = await whatsappAPI.getTemplates();
     const data = res.data?.data || res.data?.templates || [];
-    return Array.isArray(data) ? data : [];
-  } catch { return []; }
+    if (!Array.isArray(data)) return [];
+    // Meta Cloud API returns { name, status: 'APPROVED', components: [...] } —
+    // normalize into the WATemplate shape the UI expects.
+    return data.map((t: any) => {
+      const components: any[] = Array.isArray(t.components) ? t.components : [];
+      const body = components.find((c) => c?.type === 'BODY');
+      const footerComp = components.find((c) => c?.type === 'FOOTER');
+      const buttonsComp = components.find((c) => c?.type === 'BUTTONS');
+      const bodyText: string = body?.text || '';
+      return {
+        id: t.id,
+        name: t.name,
+        category: t.category || 'MARKETING',
+        language: typeof t.language === 'string' ? t.language : t.language?.code || 'en',
+        status: (t.status || 'PENDING').toLowerCase() as WATemplate['status'],
+        content: bodyText,
+        variables: (bodyText.match(/\{\{\s*\d+\s*\}\}/g) || []) as unknown as string[],
+        buttons: buttonsComp?.buttons,
+        footer: footerComp?.text,
+      } as WATemplate;
+    });
+  } catch (err) {
+    console.error('Fetch WhatsApp templates failed:', err);
+    return [];
+  }
 }
 
 async function fetchAutoReplies(): Promise<AutoReplyRule[]> {
@@ -1881,6 +1904,7 @@ const BroadcastView: React.FC = () => {
 // ============================================================
 
 const TemplateManagerView: React.FC = () => {
+  const toast = useToast();
   const [templates, setTemplates] = useState<WATemplate[]>([]);
   const [templatesLoading, setTemplatesLoading] = useState(true);
 
@@ -1889,6 +1913,7 @@ const TemplateManagerView: React.FC = () => {
   }, []);
   const [showCreate, setShowCreate] = useState(false);
   const [newTemplate, setNewTemplate] = useState({ name: '', category: 'MARKETING', language: 'en', content: '', footer: '' });
+  const [createError, setCreateError] = useState('');
   const [filterStatus, setFilterStatus] = useState<'all' | 'approved' | 'pending' | 'rejected'>('all');
 
   const filtered = templates.filter(t => filterStatus === 'all' || t.status === filterStatus);
@@ -1975,19 +2000,27 @@ const TemplateManagerView: React.FC = () => {
               <input type="text" value={newTemplate.footer} onChange={e => setNewTemplate({ ...newTemplate, footer: e.target.value })} placeholder="e.g., Reply STOP to unsubscribe" className="w-full px-4 py-2 border border-gray-300 dark:border-gray-600 rounded-lg" />
             </div>
             <div className="flex justify-end gap-3">
+              {createError && (
+                <p className="text-sm text-red-600 dark:text-red-400 self-center flex-1">{createError}</p>
+              )}
               <button onClick={() => setShowCreate(false)} className="px-4 py-2 border border-gray-300 dark:border-gray-600 rounded-lg hover:bg-gray-50 dark:hover:bg-gray-700">Cancel</button>
               <button
                 onClick={async () => {
-                  if (newTemplate.name && newTemplate.content) {
-                    try {
-                      const res = await whatsappAPI.createTemplate(newTemplate);
-                      const created = res.data?.data || res.data;
-                      setTemplates(prev => [...prev, { id: created?.id || `t-${Date.now()}`, ...newTemplate, status: 'pending' as const, variables: (newTemplate.content.match(/\{\{\d+\}\}/g) || []).map((_, i) => `var_${i + 1}`) }]);
-                    } catch {
-                      setTemplates(prev => [...prev, { id: `t-${Date.now()}`, ...newTemplate, status: 'pending' as const, variables: (newTemplate.content.match(/\{\{\d+\}\}/g) || []).map((_, i) => `var_${i + 1}`) }]);
-                    }
+                  if (!newTemplate.name || !newTemplate.content) {
+                    setCreateError('Template name and message body are required');
+                    return;
+                  }
+                  setCreateError('');
+                  try {
+                    await whatsappAPI.createTemplate(newTemplate);
+                    toast.success('Template submitted to Meta for approval');
                     setShowCreate(false);
                     setNewTemplate({ name: '', category: 'MARKETING', language: 'en', content: '', footer: '' });
+                    // Refetch from server so the real Meta state (status/id) is shown
+                    setTemplatesLoading(true);
+                    fetchTemplates().then(t => { setTemplates(t); setTemplatesLoading(false); });
+                  } catch (e: any) {
+                    setCreateError(e?.response?.data?.details || e?.response?.data?.error || e?.message || 'Failed to submit template to Meta');
                   }
                 }}
                 className="px-4 sm:px-5 md:px-6 py-2 bg-green-500 text-white rounded-lg hover:bg-green-600 font-medium"
