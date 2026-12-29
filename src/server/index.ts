@@ -1,4 +1,5 @@
-﻿import './dns-config.js'; // MUST be first: forces IPv4-first DNS so GBP/Google calls don't time out on broken IPv6 egress
+﻿import './env.js'; // MUST be first: loads .env before any module reads process.env at module scope
+import './dns-config.js'; // forces IPv4-first DNS so GBP/Google calls don't time out on broken IPv6 egress
 import express from 'express';
 import { fileURLToPath } from 'url';
 import { dirname } from 'path';
@@ -7,7 +8,6 @@ import helmet from 'helmet';
 import compression from 'compression';
 import morgan from 'morgan';
 import cookieParser from 'cookie-parser';
-import dotenv from 'dotenv';
 import crypto from 'crypto';
 import jwt from 'jsonwebtoken';
 import rateLimit from 'express-rate-limit';
@@ -186,8 +186,6 @@ import { businessIntelligenceRouter } from './routes/businessIntelligence.js';
 import { importRouter } from './routes/import.js';
 import { adminControlCenterRouter } from './routes/adminControlCenter.js';
 import { authenticate } from './middleware/auth.js';
-
-dotenv.config();
 
 // Initialize Sentry error tracking BEFORE any other imports
 import { initSentry } from './services/sentry.js';

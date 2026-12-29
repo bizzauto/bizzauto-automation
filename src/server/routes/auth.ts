@@ -74,12 +74,35 @@ const socialAuthLimiter = rateLimit({
 // Google OAuth Client for verifying ID tokens
 const googleClient = new OAuth2Client(process.env.GOOGLE_CLIENT_ID);
 
+// Only redirect back to configured frontend origins. Prevents open redirect and
+// OAuth token leakage via a forged `redirect` query param or `state` value.
+function resolveFrontendBaseUrl(requested?: unknown): string {
+  const fallbackRaw = (process.env.FRONTEND_URL || 'https://bizzautoai.com').split(',')[0].trim();
+  let fallback = 'https://bizzautoai.com';
+  try { fallback = new URL(fallbackRaw).origin; } catch { /* keep default */ }
+
+  if (typeof requested !== 'string' || !requested.trim()) return fallback;
+  try {
+    const candidate = new URL(requested);
+    const allowedOrigins = new Set<string>([fallback]);
+    for (const raw of [process.env.FRONTEND_URL, process.env.CORS_ORIGIN, process.env.BASE_URL]) {
+      if (!raw) continue;
+      for (const value of raw.split(',')) {
+        try { allowedOrigins.add(new URL(value.trim()).origin); } catch { /* ignore invalid */ }
+      }
+    }
+    return allowedOrigins.has(candidate.origin) ? candidate.origin : fallback;
+  } catch {
+    return fallback;
+  }
+}
+
 // ==================== GOOGLE OAUTH REDIRECT FLOW ====================
 // GET /api/auth/google/url - Generate Google OAuth URL for redirect
 router.get('/google/url', (req: Request, res: Response) => {
   const clientId = process.env.GOOGLE_CLIENT_ID;
   const redirectUri = process.env.GOOGLE_AUTH_REDIRECT_URL || `https://bizzautoai.com/api/auth/google/callback`;
-  const frontendUrl = (req.query.redirect as string) || `${process.env.FRONTEND_URL || 'https://bizzautoai.com'}`;
+  const frontendUrl = resolveFrontendBaseUrl(req.query.redirect);
 
   if (!clientId) {
     console.warn('[WARN] GOOGLE_CLIENT_ID is not set — Google OAuth login will not work.');
@@ -103,7 +126,7 @@ router.get('/google/url', (req: Request, res: Response) => {
 router.get('/google/link-url', authenticate, (req: AuthRequest, res: Response) => {
   const clientId = process.env.GOOGLE_CLIENT_ID;
   const redirectUri = process.env.GOOGLE_AUTH_REDIRECT_URL || `https://bizzautoai.com/api/auth/google/callback`;
-  const frontendUrl = (req.query.redirect as string) || `${process.env.FRONTEND_URL || 'https://bizzautoai.com'}`;
+  const frontendUrl = resolveFrontendBaseUrl(req.query.redirect);
 
   if (!clientId) {
     console.warn('[WARN] GOOGLE_CLIENT_ID is not set — Google OAuth linking will not work.');
@@ -148,24 +171,25 @@ router.post('/google/unlink', authenticate, async (req: AuthRequest, res: Respon
 // GET /api/auth/google/callback - Handle Google OAuth callback
 router.get('/google/callback', async (req: Request, res: Response) => {
   console.warn('[Auth] Google callback hit, state:', (req.query.state as string)?.substring(0, 50));
-  const stateRaw = req.query.state as string || '';
-  const frontendUrlDefault = process.env.FRONTEND_URL || 'https://bizzautoai.com';
-  let frontendUrl: string = frontendUrlDefault;
+  const stateRaw = typeof req.query.state === 'string' ? req.query.state : '';
+  let frontendUrl: string = resolveFrontendBaseUrl();
   let linkUserId: string | null = null;
   let isLinkMode = false;
 
-  // Try to parse state as base64url JSON (new format)
+  // Try to parse state as base64url JSON (link mode).
   try {
     const decoded = JSON.parse(Buffer.from(stateRaw, 'base64url').toString());
-    if (decoded.mode === 'link' && decoded.token) {
-      isLinkMode = true;
-      frontendUrl = decoded.redirect || frontendUrlDefault;
+    if (decoded?.mode === 'link' && decoded.token) {
       const jwtPayload = jwt.verify(decoded.token, getJwtSecret()) as any;
+      isLinkMode = true;
       linkUserId = jwtPayload.userId;
+      frontendUrl = resolveFrontendBaseUrl(decoded.redirect);
+    } else if (decoded?.redirect) {
+      frontendUrl = resolveFrontendBaseUrl(decoded.redirect);
     }
   } catch {
-    // Fallback: not a link-mode state, treat as frontendUrl (login mode)
-    frontendUrl = stateRaw || frontendUrlDefault;
+    // Legacy login-mode state was a plain frontend URL; only honour configured origins.
+    if (stateRaw) frontendUrl = resolveFrontendBaseUrl(stateRaw);
   }
 
   try {
@@ -302,16 +326,17 @@ router.get('/google/callback', async (req: Request, res: Response) => {
     });
 
     // Set tokens as httpOnly cookies (authoritative source)
+    const isProduction = process.env.NODE_ENV === 'production';
     res.cookie('auth_token', token, {
       httpOnly: true,
-      secure: true,
+      secure: isProduction,
       sameSite: 'lax',
       maxAge: 24 * 60 * 60 * 1000, // 24 hours
       path: '/',
     });
     res.cookie('refresh_token', refreshToken, {
       httpOnly: true,
-      secure: true,
+      secure: isProduction,
       sameSite: 'lax',
       maxAge: 30 * 24 * 60 * 60 * 1000, // 30 days
       path: '/',
@@ -709,7 +734,6 @@ router.post('/google', socialAuthLimiter, async (req: Request, res: Response) =>
     res.status(500).json({
       success: false,
       error: 'Failed to authenticate with Google',
-      details: error.message,
     });
   }
 });

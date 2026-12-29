@@ -47,7 +47,14 @@ services:
 
   # ==================== BIZZAUTO APP ====================
   app:
-    build: .
+    build:
+      context: .
+      dockerfile: Dockerfile
+      # Vite bakes these into the client bundle at BUILD time, so they must be
+      # build args (runtime `environment:` alone is too late).
+      args:
+        VITE_GOOGLE_CLIENT_ID: ${GOOGLE_CLIENT_ID}
+        VITE_API_URL: ${API_URL}
     container_name: bizzauto-app
     restart: always
     expose:

@@ -4,8 +4,7 @@
  * Usage: npm run worker
  */
 
-import dotenv from 'dotenv';
-dotenv.config();
+import './env.js';
 
 import { workers, shutdownWorkers, startIndiaMARTAutosync } from './workers/index.js';
 import './workers/import.worker.js';

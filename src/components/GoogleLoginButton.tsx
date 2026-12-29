@@ -6,11 +6,16 @@ const GOOGLE_CLIENT_ID = import.meta.env.VITE_GOOGLE_CLIENT_ID || '';
 // Google Identity Services popup Android-WebView mein blocked hota hai
 // ("temporarily unavailable") — native app mein redirect flow use karte hain.
 const IS_NATIVE = typeof Capacitor !== 'undefined' && Capacitor.isNativePlatform();
-// Module-level guard: Google GSI SDK should only be initialized ONCE globally.
-// Both LoginPage and RegisterPage mount this component; navigating between them
-// would re-invoke initialize() without this guard. React StrictMode's double-mount
-// in dev further multiplies the effect runs.
-let googleInitialized = false;
+// Google GSI should be initialized once per client ID globally, but every mount
+// (LoginPage <-> RegisterPage navigation, StrictMode remount) needs its own
+// renderButton into the fresh container. Keep a single global dispatcher that
+// always forwards credentials to the most recently mounted component.
+let gsiInitializedClientId: string | null = null;
+let activeCredentialHandler: ((response: { credential: string }) => void) | null = null;
+
+function dispatchGoogleCredential(response: { credential: string }) {
+  activeCredentialHandler?.(response);
+}
 
 interface Props {
   onError?: (msg: string) => void;
@@ -44,7 +49,6 @@ const GoogleLoginButton: React.FC<Props> = ({
   const buttonRef = useRef<HTMLDivElement>(null);
   const [loading, setLoading] = useState(false);
   const [sdkReady, setSdkReady] = useState(false);
-  const initializedRef = useRef(false);
 
   // Handle the credential (ID token) from Google
   const handleCredentialResponse = async (response: { credential: string }) => {
@@ -91,7 +95,21 @@ const GoogleLoginButton: React.FC<Props> = ({
     }
   };
 
-  // Initialize Google Identity Services
+  // Keep the global GSI callback pointed at this mount's latest handler/props.
+  const credentialHandlerRef = useRef(handleCredentialResponse);
+  credentialHandlerRef.current = handleCredentialResponse;
+
+  useEffect(() => {
+    const handler = (response: { credential: string }) => credentialHandlerRef.current(response);
+    activeCredentialHandler = handler;
+    return () => {
+      if (activeCredentialHandler === handler) activeCredentialHandler = null;
+    };
+  }, []);
+
+  // Initialize Google Identity Services (once per client ID) and render the
+  // button for THIS mount. The previous module-level guard skipped
+  // initialize+renderButton on remount, leaving the container empty.
   useEffect(() => {
     if (!GOOGLE_CLIENT_ID) {
       console.warn('[WARN] VITE_GOOGLE_CLIENT_ID is not set — Google sign-in will not work.');
@@ -105,46 +123,49 @@ const GoogleLoginButton: React.FC<Props> = ({
 
     const initGoogle = () => {
       if (!mounted) return;
-      if (!window.google?.accounts?.id) {
+      const gsi = window.google?.accounts?.id;
+      if (!gsi) {
         retryTimer = setTimeout(initGoogle, 200);
         return;
       }
 
-      // Prevent re-initialization (module-level guard — survives StrictMode double-mount
-      // and cross-page navigation between LoginPage and RegisterPage)
-      if (googleInitialized) return;
-      googleInitialized = true;
-
-      window.google.accounts.id.initialize({
-        client_id: GOOGLE_CLIENT_ID,
-        callback: handleCredentialResponse,
-        auto_select: false,
-        cancel_on_tap_outside: true,
-        prompt: 'select_account',  // Always show account picker, not auto-select
-      });
-
-      // Render the Google button inside our container
-      if (buttonRef.current && mounted) {
-        window.google.accounts.id.renderButton(buttonRef.current, {
-          type: 'standard',
-          theme: 'outline',
-          size: 'large',
-          text: text === 'signin_with' ? 'signin_with' : text === 'signup_with' ? 'signup_with' : 'continue_with',
-          width: buttonRef.current.offsetWidth || 320,
-          shape: 'rectangular',
-          logo_alignment: 'left',
+      if (gsiInitializedClientId !== GOOGLE_CLIENT_ID) {
+        gsi.initialize({
+          client_id: GOOGLE_CLIENT_ID,
+          callback: dispatchGoogleCredential,
+          auto_select: false,
+          cancel_on_tap_outside: true,
+          prompt: 'select_account',  // Always show account picker, not auto-select
         });
-        setSdkReady(true);
+        gsiInitializedClientId = GOOGLE_CLIENT_ID;
       }
+
+      const container = buttonRef.current;
+      if (!container || !mounted) return;
+
+      // Fresh container per mount; clear before rendering so StrictMode re-runs
+      // don't stack duplicate iframes.
+      container.innerHTML = '';
+      gsi.renderButton(container, {
+        type: 'standard',
+        theme: 'outline',
+        size: 'large',
+        text: text === 'signin_with' ? 'signin_with' : text === 'signup_with' ? 'signup_with' : 'continue_with',
+        width: container.offsetWidth || 320,
+        shape: 'rectangular',
+        logo_alignment: 'left',
+      });
+      setSdkReady(true);
     };
 
+    setSdkReady(false);
     initGoogle();
 
     return () => {
       mounted = false;
       if (retryTimer) clearTimeout(retryTimer);
     };
-  }, [GOOGLE_CLIENT_ID, text]);
+  }, [text]);
 
   // Fallback: manual prompt if button render fails
   const handleClick = () => {
@@ -160,10 +181,9 @@ const GoogleLoginButton: React.FC<Props> = ({
     if (sdkReady && window.google?.accounts?.id) {
       window.google.accounts.id.prompt((notification) => {
         if (notification.isNotDisplayed() || notification.isSkippedMoment()) {
-          // Fallback: try the popup flow
-          if (onError) {
-            onError('Google sign-in popup was blocked. Please allow popups and try again.');
-          }
+          // Popup blocked (e.g. WebView / strict cookie settings): fall back to
+          // the server-driven full-page OAuth redirect flow.
+          window.location.href = `${API_URL}/api/auth/google/url`;
         }
       });
     } else if (window.google?.accounts?.id) {
